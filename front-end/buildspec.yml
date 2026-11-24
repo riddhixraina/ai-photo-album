@@ -7,6 +7,9 @@ phases:
       - API_ID=$(aws apigateway get-rest-apis --query "items[?name=='AI Photo Search'].id | [0]" --output text)
       - KEY_ID=$(aws apigateway get-api-keys --name-query photo-album-key --query 'items[0].id' --output text)
       - API_KEY=$(aws apigateway get-api-key --api-key "$KEY_ID" --include-value --query value --output text)
-      - printf 'window.APP_CONFIG = {\n  apiKey: "%s",\n  invokeUrl: "https://%s.execute-api.%s.amazonaws.com/v1"\n};\n' "$API_KEY" "$API_ID" "$AWS_REGION" > front-end/config.js
+      - |
+        cat > front-end/config.js <<EOF
+        window.APP_CONFIG = { apiKey: "$API_KEY", invokeUrl: "https://$API_ID.execute-api.$AWS_REGION.amazonaws.com/v1" };
+        EOF
       - echo "Deploying front-end to s3://$FRONTEND_BUCKET"
       - aws s3 sync front-end "s3://$FRONTEND_BUCKET" --delete --exclude "buildspec.yml"
