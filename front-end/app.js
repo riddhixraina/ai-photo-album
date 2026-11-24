@@ -228,6 +228,9 @@
 
     uploadBtn.disabled = true;
     setStatus("Uploading…");
+    // The generated SDK drops bodies with no own enumerable keys (true for every
+    // File/Blob), so tag the file with one; axios still sends the raw binary.
+    file.sdkBinaryBody = true;
     Promise.resolve(file)
       .then(function (body) {
         return apigClient.photosObjectPut(params, body, {});
