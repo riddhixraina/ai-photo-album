@@ -475,8 +475,16 @@ Resources:
       Role: !GetAtt SiteDeployerRole.Arn
       Code:
         ZipFile: |
-          import boto3, cfnresponse, mimetypes
+          import json, urllib.request, boto3
           s3 = boto3.client("s3")
+          def send(event, context, status, reason=""):
+              body = json.dumps({"Status": status, "Reason": reason or "See CloudWatch log stream " + context.log_stream_name,
+                                 "PhysicalResourceId": event.get("PhysicalResourceId", context.log_stream_name),
+                                 "StackId": event["StackId"], "RequestId": event["RequestId"],
+                                 "LogicalResourceId": event["LogicalResourceId"], "Data": {}}).encode()
+              req = urllib.request.Request(event["ResponseURL"], data=body, method="PUT",
+                                           headers={"Content-Type": "", "Content-Length": str(len(body))})
+              urllib.request.urlopen(req, timeout=30)
           def empty(bucket):
               for page in s3.get_paginator("list_objects_v2").paginate(Bucket=bucket):
                   keys = [{"Key": o["Key"]} for o in page.get("Contents", [])]
@@ -499,16 +507,17 @@ Resources:
                       key = boto3.client("apigateway").get_api_key(apiKey=p["ApiKeyId"], includeValue=True)["value"]
                       js = 'window.APP_CONFIG = {apiKey: "%s", invokeUrl: "%s"};' % (key, p["ApiUrl"])
                       s3.put_object(Bucket=p["Bucket"], Key="config.js", Body=js, ContentType="application/javascript")
-                  cfnresponse.send(event, context, cfnresponse.SUCCESS, {})
+                  send(event, context, "SUCCESS")
               except Exception as e:
                   print(e)
-                  cfnresponse.send(event, context, cfnresponse.FAILED, {"Error": str(e)})
+                  send(event, context, "FAILED", str(e))
 
   SiteDeployment:
     Type: Custom::SiteDeployment
     DependsOn: [FrontendBucketPolicy, PhotoApiUsagePlanKey]
     Properties:
       ServiceToken: !GetAtt SiteDeployerFunction.Arn
+      ServiceTimeout: 300
       Bucket: !Ref FrontendBucket
       PhotosBucket: !Ref PhotosBucket
       Source: !If [CopyFrontend, !Ref SourceFrontendBucket, '']
