@@ -1,0 +1,16 @@
+# CodePipeline P1 - builds and deploys both Lambda functions
+version: 0.2
+phases:
+  install:
+    runtime-versions:
+      python: 3.12
+  build:
+    commands:
+      - bash lambda-functions/build.sh
+  post_build:
+    commands:
+      - aws lambda update-function-code --function-name index-photos --zip-file fileb://lambda-functions/dist/index-photos.zip --publish
+      - aws lambda update-function-code --function-name search-photos --zip-file fileb://lambda-functions/dist/search-photos.zip --publish
+artifacts:
+  files:
+    - lambda-functions/dist/*.zip

@@ -1,0 +1,219 @@
+swagger: '2.0'
+info:
+  title: AI Photo Search
+  description: 'AI Photo Search application - Cloud Computing and Big Data Systems, Assignment 3.'
+  version: 1.0.0
+schemes:
+  - https
+basePath: /v1
+produces:
+  - application/json
+x-amazon-apigateway-binary-media-types:
+  - image/png
+  - image/jpg
+  - image/jpeg
+  - image/gif
+  - image/webp
+securityDefinitions:
+  api_key:
+    type: apiKey
+    name: x-api-key
+    in: header
+x-amazon-apigateway-gateway-responses:
+  DEFAULT_4XX:
+    responseParameters:
+      gatewayresponse.header.Access-Control-Allow-Origin: "'*'"
+      gatewayresponse.header.Access-Control-Allow-Headers: "'Content-Type,X-Api-Key,x-amz-meta-customLabels'"
+  DEFAULT_5XX:
+    responseParameters:
+      gatewayresponse.header.Access-Control-Allow-Origin: "'*'"
+      gatewayresponse.header.Access-Control-Allow-Headers: "'Content-Type,X-Api-Key,x-amz-meta-customLabels'"
+paths:
+  /search:
+    get:
+      summary: photo search method
+      description: |
+        This API takes in a search query as a query parameter and returns zero or more photos that match the search query.
+      operationId: searchPhotos
+      parameters:
+        - in: query
+          name: q
+          type: string
+          required: false
+          description: the string to be searched
+      produces:
+        - application/json
+      security:
+        - api_key: []
+      responses:
+        '200':
+          description: search results
+          schema:
+            $ref: '#/definitions/SearchResponse'
+        '403':
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/Error'
+        '500':
+          description: Unexpected error
+          schema:
+            $ref: '#/definitions/Error'
+      x-amazon-apigateway-integration:
+        type: aws_proxy
+        httpMethod: POST
+        uri: arn:aws:apigateway:${REGION}:lambda:path/2015-03-31/functions/arn:aws:lambda:${REGION}:${ACCOUNT}:function:search-photos/invocations
+        passthroughBehavior: when_no_match
+    options:
+      summary: CORS support
+      consumes:
+        - application/json
+      produces:
+        - application/json
+      responses:
+        '200':
+          description: CORS preflight
+          headers:
+            Access-Control-Allow-Origin: {type: string}
+            Access-Control-Allow-Methods: {type: string}
+            Access-Control-Allow-Headers: {type: string}
+      x-amazon-apigateway-integration:
+        type: mock
+        requestTemplates:
+          application/json: '{"statusCode": 200}'
+        passthroughBehavior: when_no_match
+        responses:
+          default:
+            statusCode: '200'
+            responseParameters:
+              method.response.header.Access-Control-Allow-Origin: "'*'"
+              method.response.header.Access-Control-Allow-Methods: "'GET,OPTIONS'"
+              method.response.header.Access-Control-Allow-Headers: "'Content-Type,X-Api-Key,x-amz-meta-customLabels'"
+  /photos/{object}:
+    put:
+      summary: photo upload method
+      description: |
+        Amazon S3 proxy. Uploads the request body (a photo) to the photos bucket (B2).
+        Custom labels are sent in the x-amz-meta-customLabels header and stored as S3 object metadata.
+      operationId: uploadPhoto
+      consumes:
+        - image/png
+        - image/jpg
+        - image/jpeg
+      produces:
+        - application/json
+      parameters:
+        - in: path
+          name: object
+          type: string
+          required: true
+        - in: header
+          name: x-amz-meta-customLabels
+          type: string
+          required: false
+        - in: header
+          name: Content-Type
+          type: string
+          required: false
+      security:
+        - api_key: []
+      responses:
+        '200':
+          description: S3 PUT operation response
+          headers:
+            Access-Control-Allow-Origin: {type: string}
+          schema:
+            type: object
+        '400':
+          description: Bad request
+          headers:
+            Access-Control-Allow-Origin: {type: string}
+        '403':
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/Error'
+        '500':
+          description: Unexpected error
+          headers:
+            Access-Control-Allow-Origin: {type: string}
+          schema:
+            $ref: '#/definitions/Error'
+      x-amazon-apigateway-integration:
+        type: aws
+        httpMethod: PUT
+        uri: arn:aws:apigateway:${REGION}:s3:path/${B2}/{object}
+        credentials: arn:aws:iam::${ACCOUNT}:role/apigateway-s3-upload-role
+        passthroughBehavior: when_no_match
+        requestParameters:
+          integration.request.path.object: method.request.path.object
+          integration.request.header.x-amz-meta-customLabels: method.request.header.x-amz-meta-customLabels
+          integration.request.header.Content-Type: method.request.header.Content-Type
+        responses:
+          '4\d{2}':
+            statusCode: '400'
+            responseParameters:
+              method.response.header.Access-Control-Allow-Origin: "'*'"
+          '5\d{2}':
+            statusCode: '500'
+            responseParameters:
+              method.response.header.Access-Control-Allow-Origin: "'*'"
+          default:
+            statusCode: '200'
+            responseParameters:
+              method.response.header.Access-Control-Allow-Origin: "'*'"
+            responseTemplates:
+              application/json: '{"message": "uploaded"}'
+    options:
+      summary: CORS support
+      parameters:
+        - in: path
+          name: object
+          type: string
+          required: true
+      consumes:
+        - application/json
+      produces:
+        - application/json
+      responses:
+        '200':
+          description: CORS preflight
+          headers:
+            Access-Control-Allow-Origin: {type: string}
+            Access-Control-Allow-Methods: {type: string}
+            Access-Control-Allow-Headers: {type: string}
+      x-amazon-apigateway-integration:
+        type: mock
+        requestTemplates:
+          application/json: '{"statusCode": 200}'
+        passthroughBehavior: when_no_match
+        responses:
+          default:
+            statusCode: '200'
+            responseParameters:
+              method.response.header.Access-Control-Allow-Origin: "'*'"
+              method.response.header.Access-Control-Allow-Methods: "'PUT,OPTIONS'"
+              method.response.header.Access-Control-Allow-Headers: "'Content-Type,X-Api-Key,x-amz-meta-customLabels'"
+definitions:
+  SearchResponse:
+    type: object
+    properties:
+      results:
+        type: array
+        items:
+          $ref: '#/definitions/Photo'
+  Photo:
+    type: object
+    properties:
+      url:
+        type: string
+      labels:
+        type: array
+        items:
+          type: string
+  Error:
+    type: object
+    properties:
+      code:
+        type: integer
+        format: int32
+      message:
+        type: string

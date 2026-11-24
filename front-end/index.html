@@ -1,0 +1,79 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>AI Photo Album</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo" aria-hidden="true">◐</span>
+      <span>AI Photo Album</span>
+    </div>
+    <span class="tagline">Search your photos in plain English, by typing or by voice</span>
+  </header>
+
+  <main>
+    <section class="search-panel">
+      <form id="search-form" class="search-bar" autocomplete="off">
+        <input id="search-input" type="text" placeholder='Try "dogs", "show me cats and dogs", or a custom label like "Sam"' aria-label="Search query">
+        <button type="button" id="mic-btn" class="icon-btn" title="Search by voice" aria-label="Search by voice">
+          <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path fill="currentColor" d="M12 14a3 3 0 0 0 3-3V5a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V21h2v-3.08A7 7 0 0 0 19 11h-2z"/></svg>
+        </button>
+        <button type="submit" class="primary">Search</button>
+      </form>
+      <p id="voice-status" class="hint" aria-live="polite"></p>
+    </section>
+
+    <section class="layout">
+      <aside class="upload-card">
+        <h2>Upload a photo</h2>
+        <form id="upload-form">
+          <label class="drop" id="drop-zone">
+            <input id="file-input" type="file" accept="image/png,image/jpeg,image/jpg">
+            <img id="preview" alt="" hidden>
+            <span id="drop-text">Click or drop a JPG / PNG here</span>
+          </label>
+
+          <label for="label-input" class="field-label">Custom labels <span class="muted">(optional)</span></label>
+          <div class="chip-input" id="chip-box">
+            <input id="label-input" type="text" placeholder="Type a label and press Enter">
+          </div>
+          <p class="hint">Sent as <code>x-amz-meta-customLabels</code>, e.g. <code>Sam, Sally</code></p>
+
+          <button type="submit" class="primary wide" id="upload-btn">Upload</button>
+          <p id="upload-status" class="status" aria-live="polite"></p>
+        </form>
+      </aside>
+
+      <section class="results">
+        <div class="results-head">
+          <h2 id="results-title">Results</h2>
+          <span id="keywords" class="muted"></span>
+        </div>
+        <div id="results" class="grid">
+          <p class="empty">Search for something to see matching photos.</p>
+        </div>
+      </section>
+    </section>
+  </main>
+
+  <!-- API Gateway generated SDK (SDK1) -->
+  <script src="apiGateway-js-sdk/lib/axios/dist/axios.standalone.js"></script>
+  <script src="apiGateway-js-sdk/lib/CryptoJS/rollups/hmac-sha256.js"></script>
+  <script src="apiGateway-js-sdk/lib/CryptoJS/rollups/sha256.js"></script>
+  <script src="apiGateway-js-sdk/lib/CryptoJS/components/hmac.js"></script>
+  <script src="apiGateway-js-sdk/lib/CryptoJS/components/enc-base64.js"></script>
+  <script src="apiGateway-js-sdk/lib/url-template/url-template.js"></script>
+  <script src="apiGateway-js-sdk/lib/apiGatewayCore/sigV4Client.js"></script>
+  <script src="apiGateway-js-sdk/lib/apiGatewayCore/apiGatewayClient.js"></script>
+  <script src="apiGateway-js-sdk/lib/apiGatewayCore/simpleHttpClient.js"></script>
+  <script src="apiGateway-js-sdk/lib/apiGatewayCore/utils.js"></script>
+  <script src="apiGateway-js-sdk/apigClient.js"></script>
+
+  <script src="config.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

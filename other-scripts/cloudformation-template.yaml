@@ -1,0 +1,538 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  T1 - AI Photo Album (Assignment 3). Spins up a copy of the stack: both Lambda functions
+  (index-photos, search-photos), the API Gateway REST API (PUT /photos/{object} S3 proxy,
+  GET /search -> LF2, API key), the frontend bucket (B1, public static website) and the
+  photos bucket (B2, PUT trigger -> LF1), plus all IAM roles and permissions.
+  OpenSearch and Lex are passed in as parameters (not required in the template).
+
+Parameters:
+  OpenSearchEndpoint:
+    Type: String
+    Description: Host name of the OpenSearch "photos" domain (no https://)
+  LexBotId:
+    Type: String
+    Description: Lex V2 bot id (PhotoSearchBot)
+  LexBotAliasId:
+    Type: String
+    Description: Lex V2 bot alias id
+  SourceFrontendBucket:
+    Type: String
+    Default: ''
+    Description: Optional bucket to copy the frontend files from (leave empty for a placeholder page)
+
+Conditions:
+  CopyFrontend: !Not [!Equals [!Ref SourceFrontendBucket, '']]
+
+Resources:
+  # ------------------------------------------------------------------ S3 buckets
+  FrontendBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub '${AWS::StackName}-b1-frontend-${AWS::AccountId}'
+      WebsiteConfiguration:
+        IndexDocument: index.html
+        ErrorDocument: index.html
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        IgnorePublicAcls: true
+        BlockPublicPolicy: false
+        RestrictPublicBuckets: false
+
+  FrontendBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref FrontendBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: PublicReadForWebsite
+            Effect: Allow
+            Principal: '*'
+            Action: s3:GetObject
+            Resource: !Sub '${FrontendBucket.Arn}/*'
+
+  PhotosBucket:
+    Type: AWS::S3::Bucket
+    DependsOn: IndexPhotosS3Permission
+    Properties:
+      BucketName: !Sub '${AWS::StackName}-b2-photos-${AWS::AccountId}'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        IgnorePublicAcls: true
+        BlockPublicPolicy: false
+        RestrictPublicBuckets: false
+      CorsConfiguration:
+        CorsRules:
+          - AllowedOrigins: ['*']
+            AllowedMethods: [GET, PUT, HEAD]
+            AllowedHeaders: ['*']
+      NotificationConfiguration:
+        LambdaConfigurations:
+          - Event: s3:ObjectCreated:Put
+            Function: !GetAtt IndexPhotosFunction.Arn
+
+  PhotosBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref PhotosBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: PublicReadForPhotos
+            Effect: Allow
+            Principal: '*'
+            Action: s3:GetObject
+            Resource: !Sub '${PhotosBucket.Arn}/*'
+
+  # ------------------------------------------------------------------ IAM
+  IndexPhotosRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: lambda.amazonaws.com}
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: index-photos-access
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub 'arn:aws:s3:::${AWS::StackName}-b2-photos-${AWS::AccountId}/*'
+              - Effect: Allow
+                Action: rekognition:DetectLabels
+                Resource: '*'
+              - Effect: Allow
+                Action: es:ESHttp*
+                Resource: !Sub 'arn:aws:es:${AWS::Region}:${AWS::AccountId}:domain/*'
+
+  SearchPhotosRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: lambda.amazonaws.com}
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: search-photos-access
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [lex:RecognizeText, lex:RecognizeUtterance]
+                Resource: !Sub 'arn:aws:lex:${AWS::Region}:${AWS::AccountId}:bot-alias/${LexBotId}/*'
+              - Effect: Allow
+                Action: es:ESHttp*
+                Resource: !Sub 'arn:aws:es:${AWS::Region}:${AWS::AccountId}:domain/*'
+
+  ApiGatewayS3Role:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: apigateway.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: s3-put-photos
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: s3:PutObject
+                Resource: !Sub '${PhotosBucket.Arn}/*'
+
+  # ------------------------------------------------------------------ Lambda functions
+  IndexPhotosFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-index-photos'
+      Description: LF1 - indexes uploaded photos (Rekognition labels + custom labels) into OpenSearch
+      Runtime: python3.12
+      Handler: index.lambda_handler
+      Timeout: 30
+      MemorySize: 256
+      Role: !GetAtt IndexPhotosRole.Arn
+      Environment:
+        Variables:
+          OPENSEARCH_HOST: !Ref OpenSearchEndpoint
+      Code:
+        ZipFile: |
+          import json, os, urllib.parse, urllib.request, boto3
+          from botocore.auth import SigV4Auth
+          from botocore.awsrequest import AWSRequest
+
+          REGION = os.environ["AWS_REGION"]
+          HOST = os.environ["OPENSEARCH_HOST"]
+          s3 = boto3.client("s3")
+          rek = boto3.client("rekognition")
+
+          def es(method, path, body=None):
+              url = "https://%s/%s" % (HOST, path)
+              data = json.dumps(body).encode() if body is not None else None
+              req = AWSRequest(method=method, url=url, data=data, headers={"Content-Type": "application/json"})
+              SigV4Auth(boto3.Session().get_credentials(), "es", REGION).add_auth(req)
+              r = urllib.request.Request(url, data=data, method=method, headers=dict(req.headers))
+              with urllib.request.urlopen(r, timeout=20) as resp:
+                  return json.loads(resp.read() or b"{}")
+
+          def lambda_handler(event, context):
+              print(json.dumps(event))
+              for rec in event.get("Records", []):
+                  bucket = rec["s3"]["bucket"]["name"]
+                  key = urllib.parse.unquote_plus(rec["s3"]["object"]["key"])
+                  head = s3.head_object(Bucket=bucket, Key=key)
+                  meta = {k.lower(): v for k, v in head.get("Metadata", {}).items()}
+                  labels = [l.strip() for l in meta.get("customlabels", "").split(",") if l.strip()]
+                  res = rek.detect_labels(Image={"S3Object": {"Bucket": bucket, "Name": key}}, MaxLabels=50, MinConfidence=70)
+                  for l in res["Labels"]:
+                      labels += [l["Name"]] + [a["Name"] for a in l.get("Aliases", [])]
+                  seen, uniq = set(), []
+                  for l in labels:
+                      if l.lower() not in seen:
+                          seen.add(l.lower()); uniq.append(l)
+                  doc = {"objectKey": key, "bucket": bucket,
+                         "createdTimestamp": head["LastModified"].strftime("%Y-%m-%dT%H:%M:%S"),
+                         "labels": uniq}
+                  print(json.dumps(doc))
+                  es("PUT", "photos/_doc/" + urllib.parse.quote(bucket + "/" + key, safe="") + "?refresh=true", doc)
+              return {"statusCode": 200}
+
+  SearchPhotosFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-search-photos'
+      Description: LF2 - disambiguates the query with Lex and searches the OpenSearch photos index
+      Runtime: python3.12
+      Handler: index.lambda_handler
+      Timeout: 30
+      MemorySize: 256
+      Role: !GetAtt SearchPhotosRole.Arn
+      Environment:
+        Variables:
+          OPENSEARCH_HOST: !Ref OpenSearchEndpoint
+          LEX_BOT_ID: !Ref LexBotId
+          LEX_BOT_ALIAS_ID: !Ref LexBotAliasId
+      Code:
+        ZipFile: |
+          import json, os, re, uuid, urllib.parse, urllib.request, boto3
+          from botocore.auth import SigV4Auth
+          from botocore.awsrequest import AWSRequest
+
+          REGION = os.environ["AWS_REGION"]
+          HOST = os.environ["OPENSEARCH_HOST"]
+          lex = boto3.client("lexv2-runtime")
+          STOP = {"a","an","the","me","show","find","photo","photos","picture","pictures","image","images","of","with","in","them","and","or"}
+          CORS = {"Access-Control-Allow-Origin": "*", "Access-Control-Allow-Headers": "Content-Type,X-Api-Key,x-amz-meta-customLabels", "Content-Type": "application/json"}
+
+          def es(method, path, body=None):
+              url = "https://%s/%s" % (HOST, path)
+              data = json.dumps(body).encode() if body is not None else None
+              req = AWSRequest(method=method, url=url, data=data, headers={"Content-Type": "application/json"})
+              SigV4Auth(boto3.Session().get_credentials(), "es", REGION).add_auth(req)
+              r = urllib.request.Request(url, data=data, method=method, headers=dict(req.headers))
+              with urllib.request.urlopen(r, timeout=20) as resp:
+                  return json.loads(resp.read() or b"{}")
+
+          def keywords(q):
+              res = lex.recognize_text(botId=os.environ["LEX_BOT_ID"], botAliasId=os.environ["LEX_BOT_ALIAS_ID"],
+                                       localeId="en_US", sessionId=str(uuid.uuid4()), text=q)
+              intent = res.get("sessionState", {}).get("intent", {})
+              if intent.get("name") != "SearchIntent":
+                  return []
+              out = []
+              for slot in (intent.get("slots") or {}).values():
+                  if slot and "value" in slot:
+                      for part in re.split(r",|\band\b|\bor\b", slot["value"]["interpretedValue"].lower()):
+                          words = [w for w in re.findall(r"[a-z0-9']+", part) if w not in STOP]
+                          if words and " ".join(words) not in out:
+                              out.append(" ".join(words))
+              return out
+
+          def lambda_handler(event, context):
+              q = ((event.get("queryStringParameters") or {}).get("q") or "").strip()
+              kws = keywords(q) if q else []
+              results = []
+              if kws:
+                  body = {"size": 100, "query": {"bool": {"minimum_should_match": 1, "should": [
+                      {"match": {"labels": {"query": k, "operator": "and"}}} for k in kws]}}}
+                  for hit in es("POST", "photos/_search", body)["hits"]["hits"]:
+                      s = hit["_source"]
+                      results.append({"url": "https://%s.s3.amazonaws.com/%s" % (s["bucket"], urllib.parse.quote(s["objectKey"])),
+                                      "labels": s.get("labels", [])})
+              return {"statusCode": 200, "headers": CORS, "body": json.dumps({"results": results, "keywords": kws})}
+
+  IndexPhotosS3Permission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref IndexPhotosFunction
+      Action: lambda:InvokeFunction
+      Principal: s3.amazonaws.com
+      SourceAccount: !Ref AWS::AccountId
+      SourceArn: !Sub 'arn:aws:s3:::${AWS::StackName}-b2-photos-${AWS::AccountId}'
+
+  SearchPhotosApiPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref SearchPhotosFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${PhotoApi}/*/GET/search'
+
+  # ------------------------------------------------------------------ API Gateway
+  PhotoApi:
+    Type: AWS::ApiGateway::RestApi
+    Properties:
+      Name: !Sub '${AWS::StackName}-ai-photo-search'
+      EndpointConfiguration:
+        Types: [REGIONAL]
+      Parameters:
+        basepath: ignore
+      Body:
+        swagger: '2.0'
+        info: {title: !Sub '${AWS::StackName}-ai-photo-search', version: 1.0.0}
+        schemes: [https]
+        x-amazon-apigateway-binary-media-types: [image/png, image/jpg, image/jpeg, image/gif, image/webp]
+        securityDefinitions:
+          api_key: {type: apiKey, name: x-api-key, in: header}
+        x-amazon-apigateway-gateway-responses:
+          DEFAULT_4XX:
+            responseParameters:
+              gatewayresponse.header.Access-Control-Allow-Origin: "'*'"
+              gatewayresponse.header.Access-Control-Allow-Headers: "'Content-Type,X-Api-Key,x-amz-meta-customLabels'"
+          DEFAULT_5XX:
+            responseParameters:
+              gatewayresponse.header.Access-Control-Allow-Origin: "'*'"
+              gatewayresponse.header.Access-Control-Allow-Headers: "'Content-Type,X-Api-Key,x-amz-meta-customLabels'"
+        paths:
+          /search:
+            get:
+              operationId: searchPhotos
+              parameters:
+                - {in: query, name: q, type: string, required: false}
+              security: [{api_key: []}]
+              responses:
+                '200': {description: search results}
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                uri: !Sub 'arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${SearchPhotosFunction.Arn}/invocations'
+            options:
+              responses:
+                '200':
+                  description: CORS
+                  headers:
+                    Access-Control-Allow-Origin: {type: string}
+                    Access-Control-Allow-Methods: {type: string}
+                    Access-Control-Allow-Headers: {type: string}
+              x-amazon-apigateway-integration:
+                type: mock
+                requestTemplates: {application/json: '{"statusCode": 200}'}
+                responses:
+                  default:
+                    statusCode: '200'
+                    responseParameters:
+                      method.response.header.Access-Control-Allow-Origin: "'*'"
+                      method.response.header.Access-Control-Allow-Methods: "'GET,OPTIONS'"
+                      method.response.header.Access-Control-Allow-Headers: "'Content-Type,X-Api-Key,x-amz-meta-customLabels'"
+          /photos/{object}:
+            put:
+              operationId: uploadPhoto
+              consumes: [image/png, image/jpg, image/jpeg]
+              parameters:
+                - {in: path, name: object, type: string, required: true}
+                - {in: header, name: x-amz-meta-customLabels, type: string, required: false}
+                - {in: header, name: Content-Type, type: string, required: false}
+              security: [{api_key: []}]
+              responses:
+                '200':
+                  description: S3 PUT operation response
+                  headers: {Access-Control-Allow-Origin: {type: string}}
+                '400':
+                  description: Bad request
+                  headers: {Access-Control-Allow-Origin: {type: string}}
+                '500':
+                  description: Error
+                  headers: {Access-Control-Allow-Origin: {type: string}}
+              x-amazon-apigateway-integration:
+                type: aws
+                httpMethod: PUT
+                uri: !Sub 'arn:aws:apigateway:${AWS::Region}:s3:path/${PhotosBucket}/{object}'
+                credentials: !GetAtt ApiGatewayS3Role.Arn
+                passthroughBehavior: when_no_match
+                requestParameters:
+                  integration.request.path.object: method.request.path.object
+                  integration.request.header.x-amz-meta-customLabels: method.request.header.x-amz-meta-customLabels
+                  integration.request.header.Content-Type: method.request.header.Content-Type
+                responses:
+                  '4\d{2}':
+                    statusCode: '400'
+                    responseParameters: {method.response.header.Access-Control-Allow-Origin: "'*'"}
+                  '5\d{2}':
+                    statusCode: '500'
+                    responseParameters: {method.response.header.Access-Control-Allow-Origin: "'*'"}
+                  default:
+                    statusCode: '200'
+                    responseParameters: {method.response.header.Access-Control-Allow-Origin: "'*'"}
+            options:
+              parameters:
+                - {in: path, name: object, type: string, required: true}
+              responses:
+                '200':
+                  description: CORS
+                  headers:
+                    Access-Control-Allow-Origin: {type: string}
+                    Access-Control-Allow-Methods: {type: string}
+                    Access-Control-Allow-Headers: {type: string}
+              x-amazon-apigateway-integration:
+                type: mock
+                requestTemplates: {application/json: '{"statusCode": 200}'}
+                responses:
+                  default:
+                    statusCode: '200'
+                    responseParameters:
+                      method.response.header.Access-Control-Allow-Origin: "'*'"
+                      method.response.header.Access-Control-Allow-Methods: "'PUT,OPTIONS'"
+                      method.response.header.Access-Control-Allow-Headers: "'Content-Type,X-Api-Key,x-amz-meta-customLabels'"
+
+  PhotoApiDeployment:
+    Type: AWS::ApiGateway::Deployment
+    Properties:
+      RestApiId: !Ref PhotoApi
+
+  PhotoApiStage:
+    Type: AWS::ApiGateway::Stage
+    Properties:
+      RestApiId: !Ref PhotoApi
+      DeploymentId: !Ref PhotoApiDeployment
+      StageName: v1
+
+  PhotoApiKey:
+    Type: AWS::ApiGateway::ApiKey
+    Properties:
+      Name: !Sub '${AWS::StackName}-api-key'
+      Enabled: true
+
+  PhotoApiUsagePlan:
+    Type: AWS::ApiGateway::UsagePlan
+    Properties:
+      UsagePlanName: !Sub '${AWS::StackName}-usage-plan'
+      ApiStages:
+        - ApiId: !Ref PhotoApi
+          Stage: !Ref PhotoApiStage
+      Throttle: {BurstLimit: 50, RateLimit: 20}
+
+  PhotoApiUsagePlanKey:
+    Type: AWS::ApiGateway::UsagePlanKey
+    Properties:
+      KeyId: !Ref PhotoApiKey
+      KeyType: API_KEY
+      UsagePlanId: !Ref PhotoApiUsagePlan
+
+  # ------------------------------------------------------------------ Frontend content
+  # Custom resource: copies the frontend into B1 (or writes a placeholder page), writes a
+  # config.js pointing at this stack's API, and empties both buckets on stack deletion.
+  SiteDeployerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: lambda.amazonaws.com}
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: site-deployer
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [s3:GetObject, s3:ListBucket, s3:PutObject, s3:DeleteObject]
+                Resource: '*'
+              - Effect: Allow
+                Action: apigateway:GET
+                Resource: !Sub 'arn:aws:apigateway:${AWS::Region}::/apikeys/*'
+
+  SiteDeployerFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      Runtime: python3.12
+      Handler: index.handler
+      Timeout: 300
+      Role: !GetAtt SiteDeployerRole.Arn
+      Code:
+        ZipFile: |
+          import boto3, cfnresponse, mimetypes
+          s3 = boto3.client("s3")
+          def empty(bucket):
+              for page in s3.get_paginator("list_objects_v2").paginate(Bucket=bucket):
+                  keys = [{"Key": o["Key"]} for o in page.get("Contents", [])]
+                  if keys:
+                      s3.delete_objects(Bucket=bucket, Delete={"Objects": keys})
+          def handler(event, context):
+              p = event["ResourceProperties"]
+              try:
+                  if event["RequestType"] == "Delete":
+                      empty(p["Bucket"]); empty(p["PhotosBucket"])
+                  else:
+                      if p.get("Source"):
+                          for page in s3.get_paginator("list_objects_v2").paginate(Bucket=p["Source"]):
+                              for o in page.get("Contents", []):
+                                  if o["Key"] != "config.js":
+                                      s3.copy_object(Bucket=p["Bucket"], Key=o["Key"], CopySource={"Bucket": p["Source"], "Key": o["Key"]})
+                      else:
+                          html = "<html><body><h1>AI Photo Album</h1><p>Deployed by CloudFormation stack %s</p><p>API: %s</p></body></html>" % (p["Stack"], p["ApiUrl"])
+                          s3.put_object(Bucket=p["Bucket"], Key="index.html", Body=html, ContentType="text/html")
+                      key = boto3.client("apigateway").get_api_key(apiKey=p["ApiKeyId"], includeValue=True)["value"]
+                      js = 'window.APP_CONFIG = {apiKey: "%s", invokeUrl: "%s"};' % (key, p["ApiUrl"])
+                      s3.put_object(Bucket=p["Bucket"], Key="config.js", Body=js, ContentType="application/javascript")
+                  cfnresponse.send(event, context, cfnresponse.SUCCESS, {})
+              except Exception as e:
+                  print(e)
+                  cfnresponse.send(event, context, cfnresponse.FAILED, {"Error": str(e)})
+
+  SiteDeployment:
+    Type: Custom::SiteDeployment
+    DependsOn: [FrontendBucketPolicy, PhotoApiUsagePlanKey]
+    Properties:
+      ServiceToken: !GetAtt SiteDeployerFunction.Arn
+      Bucket: !Ref FrontendBucket
+      PhotosBucket: !Ref PhotosBucket
+      Source: !If [CopyFrontend, !Ref SourceFrontendBucket, '']
+      Stack: !Ref AWS::StackName
+      ApiKeyId: !Ref PhotoApiKey
+      ApiUrl: !Sub 'https://${PhotoApi}.execute-api.${AWS::Region}.amazonaws.com/v1'
+
+Outputs:
+  FrontendWebsiteURL:
+    Description: Public URL of the frontend (B1) static website
+    Value: !GetAtt FrontendBucket.WebsiteURL
+  ApiInvokeURL:
+    Description: API Gateway invoke URL
+    Value: !Sub 'https://${PhotoApi}.execute-api.${AWS::Region}.amazonaws.com/v1'
+  ApiKeyId:
+    Description: API key id (value - aws apigateway get-api-key --include-value)
+    Value: !Ref PhotoApiKey
+  PhotosBucketName:
+    Description: Photos bucket (B2)
+    Value: !Ref PhotosBucket
+  FrontendBucketName:
+    Description: Frontend bucket (B1)
+    Value: !Ref FrontendBucket
+  IndexPhotosFunctionName:
+    Value: !Ref IndexPhotosFunction
+  SearchPhotosFunctionName:
+    Value: !Ref SearchPhotosFunction
