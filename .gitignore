@@ -1,4 +1,4 @@
-dist/
+lambda-functions/dist/
 .DS_Store
 __pycache__/
 # generated at deploy time (contains the API key)
